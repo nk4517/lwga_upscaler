@@ -644,3 +644,678 @@ template __global__ void gradient_aware_upscale_backward_src_centric_kernel<floa
     const float5* __restrict__,
     float5* __restrict__, float5* __restrict__,
     float5* __restrict__, float5* __restrict__);
+
+
+// ============================================================================
+// Separable two-pass variant.
+// The bicubic weight is an outer product: ∂p/∂F[i,j] = cx[i] cy[j], so the
+// 2D interpolation factorizes into a vertical pass followed by a horizontal
+// pass over an intermediate per-column buffer [dst_H, src_W]:
+//   mid_f  = interpolation of (render, dy) along y  -> f(sx, y)
+//   mid_fx = interpolation of (dx, dxy) along y     -> fx(sx, y)
+// Work per pixel drops from O(kx*ky) to O(kx + ky).
+// ============================================================================
+
+// Separable forward, pass 1 (vertical): one thread per (src_x, dst_y)
+template<typename T>
+__global__ void gradient_aware_upscale_sep_y_kernel(
+    const int batch_size,
+    const int dst_h,
+    const int dst_w,
+    const int src_h,
+    const int src_w,
+    const float* __restrict__ roi,
+    const T* __restrict__ render,
+    const T* __restrict__ dx,
+    const T* __restrict__ dy,
+    const T* __restrict__ dxy,
+    T* __restrict__ mid_f,
+    T* __restrict__ mid_fx
+) {
+    const int batch_idx = blockIdx.x;
+    const int dst_y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int sx = blockIdx.z * blockDim.x + threadIdx.x;
+
+    if (sx >= src_w || dst_y >= dst_h || batch_idx >= batch_size) return;
+
+    const int src_stride = src_h * src_w;
+    const int mid_stride = dst_h * src_w;
+
+    roi += batch_idx * 4;
+    render += batch_idx * src_stride;
+    dx += batch_idx * src_stride;
+    dy += batch_idx * src_stride;
+    dxy += batch_idx * src_stride;
+    mid_f += batch_idx * mid_stride;
+    mid_fx += batch_idx * mid_stride;
+
+    const float roi_y1 = roi[1];
+    const float roi_h = roi[3] - roi_y1;
+
+    const float src_y = roi_y1 + (dst_y + 0.5f) * roi_h / dst_h - 0.5f;
+
+    int y0 = floorf(src_y);
+    const float ty = src_y - y0;
+    const int y1 = min(y0 + 1, src_h - 1);
+    y0 = max(0, min(y0, src_h - 1));
+
+    float cy[4];
+    compute_C_inv_T_p(ty, cy);
+
+    const int i0 = y0 * src_w + sx;
+    const int i1 = y1 * src_w + sx;
+    const int out_idx = dst_y * src_w + sx;
+
+    mid_f[out_idx]  = render[i0] * cy[0] + render[i1] * cy[1] + dy[i0] * cy[2] + dy[i1] * cy[3];
+    mid_fx[out_idx] = dx[i0] * cy[0] + dx[i1] * cy[1] + dxy[i0] * cy[2] + dxy[i1] * cy[3];
+}
+
+// Separable forward, pass 2 (horizontal): one thread per (dst_x, dst_y)
+template<typename T>
+__global__ void gradient_aware_upscale_sep_x_kernel(
+    const int batch_size,
+    const int dst_h,
+    const int dst_w,
+    const int src_h,
+    const int src_w,
+    const float* __restrict__ roi,
+    const T* __restrict__ mid_f,
+    const T* __restrict__ mid_fx,
+    T* __restrict__ output
+) {
+    const int batch_idx = blockIdx.x;
+    const int dst_y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int dst_x = blockIdx.z * blockDim.x + threadIdx.x;
+
+    if (dst_x >= dst_w || dst_y >= dst_h || batch_idx >= batch_size) return;
+
+    const int mid_stride = dst_h * src_w;
+    const int dst_stride = dst_h * dst_w;
+
+    roi += batch_idx * 4;
+    mid_f += batch_idx * mid_stride;
+    mid_fx += batch_idx * mid_stride;
+    output += batch_idx * dst_stride;
+
+    const float roi_x1 = roi[0];
+    const float roi_w = roi[2] - roi_x1;
+
+    const float src_x = roi_x1 + (dst_x + 0.5f) * roi_w / dst_w - 0.5f;
+
+    int x0 = floorf(src_x);
+    const float tx = src_x - x0;
+    const int x1 = min(x0 + 1, src_w - 1);
+    x0 = max(0, min(x0, src_w - 1));
+
+    float cx[4];
+    compute_C_inv_T_p(tx, cx);
+
+    const int row = dst_y * src_w;
+    output[dst_y * dst_w + dst_x] =
+        mid_f[row + x0] * cx[0] + mid_f[row + x1] * cx[1] +
+        mid_fx[row + x0] * cx[2] + mid_fx[row + x1] * cx[3];
+}
+
+template __global__ void gradient_aware_upscale_sep_y_kernel<float>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float* __restrict__, const float* __restrict__,
+    const float* __restrict__, const float* __restrict__,
+    float* __restrict__, float* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_y_kernel<float2>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float2* __restrict__, const float2* __restrict__,
+    const float2* __restrict__, const float2* __restrict__,
+    float2* __restrict__, float2* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_y_kernel<float3>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float3* __restrict__, const float3* __restrict__,
+    const float3* __restrict__, const float3* __restrict__,
+    float3* __restrict__, float3* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_y_kernel<float4>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float4* __restrict__, const float4* __restrict__,
+    const float4* __restrict__, const float4* __restrict__,
+    float4* __restrict__, float4* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_y_kernel<float5>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float5* __restrict__, const float5* __restrict__,
+    const float5* __restrict__, const float5* __restrict__,
+    float5* __restrict__, float5* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_x_kernel<float>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float* __restrict__, const float* __restrict__,
+    float* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_x_kernel<float2>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float2* __restrict__, const float2* __restrict__,
+    float2* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_x_kernel<float3>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float3* __restrict__, const float3* __restrict__,
+    float3* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_x_kernel<float4>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float4* __restrict__, const float4* __restrict__,
+    float4* __restrict__);
+
+template __global__ void gradient_aware_upscale_sep_x_kernel<float5>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float5* __restrict__, const float5* __restrict__,
+    float5* __restrict__);
+
+
+// Separable backward, pass 1 (horizontal reduction over dst_x):
+// one thread per (src_x column, dst_y row), no atomics:
+//   gmid_f  = Σ_x g   cx[role_x]      (value-role weight)
+//   gmid_fx = Σ_x g   cx[role_x + 2]  (x-derivative-role weight)
+template<typename T>
+__global__ void gradient_aware_upscale_backward_sep_x_kernel(
+    const int batch_size,
+    const int dst_h,
+    const int dst_w,
+    const int src_h,
+    const int src_w,
+    const float* __restrict__ roi,
+    const T* __restrict__ grad_output,
+    T* __restrict__ gmid_f,
+    T* __restrict__ gmid_fx
+) {
+    const int batch_idx = blockIdx.x;
+    const int dst_y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int sx = blockIdx.z * blockDim.x + threadIdx.x;
+
+    if (sx >= src_w || dst_y >= dst_h || batch_idx >= batch_size) return;
+
+    const int mid_stride = dst_h * src_w;
+    const int dst_stride = dst_h * dst_w;
+
+    roi += batch_idx * 4;
+    grad_output += batch_idx * dst_stride;
+    gmid_f += batch_idx * mid_stride;
+    gmid_fx += batch_idx * mid_stride;
+
+    const float roi_x1 = roi[0];
+    const float roi_w = roi[2] - roi_x1;
+    const float scale_x = (float)dst_w / roi_w;
+
+    T acc_f{}, acc_fx{};
+
+    #pragma unroll
+    for (int role_x = 0; role_x < 2; role_x++) {
+        const int cell_x0 = sx - role_x;
+        if (cell_x0 < 0 || cell_x0 >= src_w - 1) continue;
+
+        float cell_x_lo = cell_x0 + 0.5f;
+        float cell_x_hi = cell_x0 + 1.5f;
+        if (cell_x0 == 0) cell_x_lo = -1e9f;
+        if (cell_x0 == src_w - 2) cell_x_hi = 1e9f;
+
+        const int dst_x_min = max(0, (int)ceilf((cell_x_lo - roi_x1) * scale_x - 0.5f));
+        const int dst_x_max = min(dst_w - 1, (int)floorf((cell_x_hi - roi_x1) * scale_x - 0.5f - 1e-6f));
+
+        for (int dst_x = dst_x_min; dst_x <= dst_x_max; dst_x++) {
+            const float src_x_f = roi_x1 + (dst_x + 0.5f) * roi_w / dst_w - 0.5f;
+            const float tx = src_x_f - cell_x0;
+            float cx[4];
+            compute_C_inv_T_p(tx, cx);
+
+            const T g = grad_output[dst_y * dst_w + dst_x];
+            acc_f  += g * cx[role_x];
+            acc_fx += g * cx[role_x + 2];
+        }
+    }
+
+    const int out_idx = dst_y * src_w + sx;
+    gmid_f[out_idx] = acc_f;
+    gmid_fx[out_idx] = acc_fx;
+}
+
+// Separable backward, pass 2 (vertical reduction over dst_y):
+// one thread per (src_x, src_y), folds the per-column accumulators with cy
+// into the four source gradients, no atomics
+template<typename T>
+__global__ void gradient_aware_upscale_backward_sep_y_kernel(
+    const int batch_size,
+    const int dst_h,
+    const int dst_w,
+    const int src_h,
+    const int src_w,
+    const float* __restrict__ roi,
+    const T* __restrict__ gmid_f,
+    const T* __restrict__ gmid_fx,
+    T* __restrict__ grad_render,
+    T* __restrict__ grad_dx,
+    T* __restrict__ grad_dy,
+    T* __restrict__ grad_dxy
+) {
+    const int batch_idx = blockIdx.x;
+    const int sy = blockIdx.y * blockDim.y + threadIdx.y;
+    const int sx = blockIdx.z * blockDim.x + threadIdx.x;
+
+    if (sx >= src_w || sy >= src_h || batch_idx >= batch_size) return;
+
+    const int src_stride = src_h * src_w;
+    const int mid_stride = dst_h * src_w;
+
+    roi += batch_idx * 4;
+    gmid_f += batch_idx * mid_stride;
+    gmid_fx += batch_idx * mid_stride;
+    grad_render += batch_idx * src_stride;
+    grad_dx += batch_idx * src_stride;
+    grad_dy += batch_idx * src_stride;
+    grad_dxy += batch_idx * src_stride;
+
+    const float roi_y1 = roi[1];
+    const float roi_h = roi[3] - roi_y1;
+    const float scale_y = (float)dst_h / roi_h;
+
+    T acc_f{}, acc_fx{}, acc_fy{}, acc_fxy{};
+
+    #pragma unroll
+    for (int role_y = 0; role_y < 2; role_y++) {
+        const int cell_y0 = sy - role_y;
+        if (cell_y0 < 0 || cell_y0 >= src_h - 1) continue;
+
+        float cell_y_lo = cell_y0 + 0.5f;
+        float cell_y_hi = cell_y0 + 1.5f;
+        if (cell_y0 == 0) cell_y_lo = -1e9f;
+        if (cell_y0 == src_h - 2) cell_y_hi = 1e9f;
+
+        const int dst_y_min = max(0, (int)ceilf((cell_y_lo - roi_y1) * scale_y - 0.5f));
+        const int dst_y_max = min(dst_h - 1, (int)floorf((cell_y_hi - roi_y1) * scale_y - 0.5f - 1e-6f));
+
+        for (int dst_y = dst_y_min; dst_y <= dst_y_max; dst_y++) {
+            const float src_y_f = roi_y1 + (dst_y + 0.5f) * roi_h / dst_h - 0.5f;
+            const float ty = src_y_f - cell_y0;
+            float cy[4];
+            compute_C_inv_T_p(ty, cy);
+
+            const int mid_idx = dst_y * src_w + sx;
+            const T gf = gmid_f[mid_idx];
+            const T gfx = gmid_fx[mid_idx];
+
+            acc_f   += gf * cy[role_y];
+            acc_fy  += gf * cy[role_y + 2];
+            acc_fx  += gfx * cy[role_y];
+            acc_fxy += gfx * cy[role_y + 2];
+        }
+    }
+
+    const int src_idx = sy * src_w + sx;
+    grad_render[src_idx] = acc_f;
+    grad_dx[src_idx] = acc_fx;
+    grad_dy[src_idx] = acc_fy;
+    grad_dxy[src_idx] = acc_fxy;
+}
+
+template __global__ void gradient_aware_upscale_backward_sep_x_kernel<float>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float* __restrict__,
+    float* __restrict__, float* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_x_kernel<float2>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float2* __restrict__,
+    float2* __restrict__, float2* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_x_kernel<float3>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float3* __restrict__,
+    float3* __restrict__, float3* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_x_kernel<float4>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float4* __restrict__,
+    float4* __restrict__, float4* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_x_kernel<float5>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float5* __restrict__,
+    float5* __restrict__, float5* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_y_kernel<float>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float* __restrict__, const float* __restrict__,
+    float* __restrict__, float* __restrict__,
+    float* __restrict__, float* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_y_kernel<float2>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float2* __restrict__, const float2* __restrict__,
+    float2* __restrict__, float2* __restrict__,
+    float2* __restrict__, float2* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_y_kernel<float3>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float3* __restrict__, const float3* __restrict__,
+    float3* __restrict__, float3* __restrict__,
+    float3* __restrict__, float3* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_y_kernel<float4>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float4* __restrict__, const float4* __restrict__,
+    float4* __restrict__, float4* __restrict__,
+    float4* __restrict__, float4* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_sep_y_kernel<float5>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float5* __restrict__, const float5* __restrict__,
+    float5* __restrict__, float5* __restrict__,
+    float5* __restrict__, float5* __restrict__);
+
+
+// ============================================================================
+// Fused separable kernels: same math as the sep_y/sep_x pair, but the
+// intermediate per-column values stay in a shared-memory tile, so no global
+// buffer traffic. Requires scale >= 1 on both axes and a FUSED_TILE x
+// FUSED_TILE block.
+// ============================================================================
+
+// Fused forward: one thread per dst pixel; vertical interpolation fills the
+// shared tile (FUSED_SRC_W src columns per dst row), then the horizontal
+// combine reads two neighbouring columns
+template<typename T>
+__global__ void gradient_aware_upscale_fused_kernel(
+    const int batch_size,
+    const int dst_h,
+    const int dst_w,
+    const int src_h,
+    const int src_w,
+    const float* __restrict__ roi,
+    const T* __restrict__ render,
+    const T* __restrict__ dx,
+    const T* __restrict__ dy,
+    const T* __restrict__ dxy,
+    T* __restrict__ output
+) {
+    const int batch_idx = blockIdx.x;
+    const int dst_y = blockIdx.y * FUSED_TILE + threadIdx.y;
+    const int dst_x = blockIdx.z * FUSED_TILE + threadIdx.x;
+
+    const int src_stride = src_h * src_w;
+    const int dst_stride = dst_h * dst_w;
+
+    roi += batch_idx * 4;
+    render += batch_idx * src_stride;
+    dx += batch_idx * src_stride;
+    dy += batch_idx * src_stride;
+    dxy += batch_idx * src_stride;
+    output += batch_idx * dst_stride;
+
+    const float roi_x1 = roi[0];
+    const float roi_y1 = roi[1];
+    const float roi_w = roi[2] - roi_x1;
+    const float roi_h = roi[3] - roi_y1;
+
+    __shared__ T sm_f[FUSED_TILE][FUSED_SRC_W];
+    __shared__ T sm_fx[FUSED_TILE][FUSED_SRC_W];
+
+    // leftmost src column needed by this dst tile (scale_x >= 1 keeps the
+    // whole tile within FUSED_SRC_W columns)
+    const int dst_x_blk = blockIdx.z * FUSED_TILE;
+    const int x_base = (int)floorf(roi_x1 + (dst_x_blk + 0.5f) * roi_w / dst_w - 0.5f);
+
+    // vertical pass into shared memory
+    if (dst_y < dst_h) {
+        const float src_y = roi_y1 + (dst_y + 0.5f) * roi_h / dst_h - 0.5f;
+
+        int y0 = floorf(src_y);
+        const float ty = src_y - y0;
+        const int y1 = min(y0 + 1, src_h - 1);
+        y0 = max(0, min(y0, src_h - 1));
+
+        float cy[4];
+        compute_C_inv_T_p(ty, cy);
+
+        for (int col = threadIdx.x; col < FUSED_SRC_W; col += FUSED_TILE) {
+            const int sxc = max(0, min(x_base + col, src_w - 1));
+            const int i0 = y0 * src_w + sxc;
+            const int i1 = y1 * src_w + sxc;
+            sm_f[threadIdx.y][col]  = render[i0] * cy[0] + render[i1] * cy[1] + dy[i0] * cy[2] + dy[i1] * cy[3];
+            sm_fx[threadIdx.y][col] = dx[i0] * cy[0] + dx[i1] * cy[1] + dxy[i0] * cy[2] + dxy[i1] * cy[3];
+        }
+    }
+    __syncthreads();
+
+    if (dst_x >= dst_w || dst_y >= dst_h) return;
+
+    // horizontal pass from shared memory
+    const float src_x = roi_x1 + (dst_x + 0.5f) * roi_w / dst_w - 0.5f;
+    const int x0 = (int)floorf(src_x);
+    const float tx = src_x - x0;
+
+    float cx[4];
+    compute_C_inv_T_p(tx, cx);
+
+    const int col0 = x0 - x_base;  // in [0, FUSED_SRC_W - 2] for scale_x >= 1
+    output[dst_y * dst_w + dst_x] =
+        sm_f[threadIdx.y][col0] * cx[0] + sm_f[threadIdx.y][col0 + 1] * cx[1] +
+        sm_fx[threadIdx.y][col0] * cx[2] + sm_fx[threadIdx.y][col0 + 1] * cx[3];
+}
+
+// Fused backward: one thread per src pixel; dst rows covered by the block are
+// swept in FUSED_TILE-row chunks: phase A reduces grad_output rows
+// horizontally into a shared gmid tile, phase B folds the tile vertically
+// into per-src-pixel accumulators. dst_y membership of a y-role is decided
+// via the clamped cell index, which is equivalent to the range formulas of
+// the separable pass (boundary extensions included).
+template<typename T>
+__global__ void gradient_aware_upscale_backward_fused_kernel(
+    const int batch_size,
+    const int dst_h,
+    const int dst_w,
+    const int src_h,
+    const int src_w,
+    const float* __restrict__ roi,
+    const T* __restrict__ grad_output,
+    T* __restrict__ grad_render,
+    T* __restrict__ grad_dx,
+    T* __restrict__ grad_dy,
+    T* __restrict__ grad_dxy
+) {
+    const int batch_idx = blockIdx.x;
+    const int sy = blockIdx.y * FUSED_TILE + threadIdx.y;
+    const int sx = blockIdx.z * FUSED_TILE + threadIdx.x;
+
+    const int src_stride = src_h * src_w;
+    const int dst_stride = dst_h * dst_w;
+
+    roi += batch_idx * 4;
+    grad_output += batch_idx * dst_stride;
+    grad_render += batch_idx * src_stride;
+    grad_dx += batch_idx * src_stride;
+    grad_dy += batch_idx * src_stride;
+    grad_dxy += batch_idx * src_stride;
+
+    const float roi_x1 = roi[0];
+    const float roi_y1 = roi[1];
+    const float roi_w = roi[2] - roi_x1;
+    const float roi_h = roi[3] - roi_y1;
+    const float scale_x = (float)dst_w / roi_w;
+    const float scale_y = (float)dst_h / roi_h;
+
+    // union of dst_y ranges of all src rows in this block
+    const int sy0_blk = blockIdx.y * FUSED_TILE;
+    const int cell_y_min = max(0, sy0_blk - 1);
+    const int cell_y_max = min(src_h - 2, sy0_blk + FUSED_TILE - 1);
+    int blk_dy_lo = 0, blk_dy_hi = -1;
+    if (cell_y_min <= cell_y_max) {
+        blk_dy_lo = (cell_y_min == 0) ? 0
+            : max(0, (int)ceilf((cell_y_min + 0.5f - roi_y1) * scale_y - 0.5f));
+        blk_dy_hi = (cell_y_max == src_h - 2) ? dst_h - 1
+            : min(dst_h - 1, (int)floorf((cell_y_max + 1.5f - roi_y1) * scale_y - 0.5f - 1e-6f));
+    }
+
+    __shared__ T sm_gf[FUSED_TILE][FUSED_TILE];
+    __shared__ T sm_gfx[FUSED_TILE][FUSED_TILE];
+
+    T acc_f{}, acc_fx{}, acc_fy{}, acc_fxy{};
+
+    for (int chunk_y = blk_dy_lo; chunk_y <= blk_dy_hi; chunk_y += FUSED_TILE) {
+        // phase A: horizontal reduction of one dst row per thread row
+        const int dy_a = chunk_y + threadIdx.y;
+        T gacc_f{}, gacc_fx{};
+        if (dy_a <= blk_dy_hi) {
+            #pragma unroll
+            for (int role_x = 0; role_x < 2; role_x++) {
+                const int cell_x0 = sx - role_x;
+                if (cell_x0 < 0 || cell_x0 >= src_w - 1) continue;
+
+                float cell_x_lo = cell_x0 + 0.5f;
+                float cell_x_hi = cell_x0 + 1.5f;
+                if (cell_x0 == 0) cell_x_lo = -1e9f;
+                if (cell_x0 == src_w - 2) cell_x_hi = 1e9f;
+
+                const int dst_x_min = max(0, (int)ceilf((cell_x_lo - roi_x1) * scale_x - 0.5f));
+                const int dst_x_max = min(dst_w - 1, (int)floorf((cell_x_hi - roi_x1) * scale_x - 0.5f - 1e-6f));
+
+                for (int dst_x = dst_x_min; dst_x <= dst_x_max; dst_x++) {
+                    const float src_x_f = roi_x1 + (dst_x + 0.5f) * roi_w / dst_w - 0.5f;
+                    const float tx = src_x_f - cell_x0;
+                    float cx[4];
+                    compute_C_inv_T_p(tx, cx);
+
+                    const T g = grad_output[dy_a * dst_w + dst_x];
+                    gacc_f  += g * cx[role_x];
+                    gacc_fx += g * cx[role_x + 2];
+                }
+            }
+        }
+        sm_gf[threadIdx.y][threadIdx.x] = gacc_f;
+        sm_gfx[threadIdx.y][threadIdx.x] = gacc_fx;
+        __syncthreads();
+
+        // phase B: vertical reduction of the shared tile
+        if (sx < src_w && sy < src_h) {
+            #pragma unroll
+            for (int j = 0; j < FUSED_TILE; j++) {
+                const int dy_b = chunk_y + j;
+                if (dy_b > blk_dy_hi) break;
+
+                const float src_y_f = roi_y1 + (dy_b + 0.5f) * roi_h / dst_h - 0.5f;
+                const int ycell = max(0, min((int)floorf(src_y_f), src_h - 2));
+                const int role_y = sy - ycell;
+                if (role_y < 0 || role_y > 1) continue;
+
+                const float ty = src_y_f - ycell;
+                float cy[4];
+                compute_C_inv_T_p(ty, cy);
+
+                const T gf = sm_gf[j][threadIdx.x];
+                const T gfx = sm_gfx[j][threadIdx.x];
+
+                acc_f   += gf * cy[role_y];
+                acc_fy  += gf * cy[role_y + 2];
+                acc_fx  += gfx * cy[role_y];
+                acc_fxy += gfx * cy[role_y + 2];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (sx >= src_w || sy >= src_h) return;
+
+    const int src_idx = sy * src_w + sx;
+    grad_render[src_idx] = acc_f;
+    grad_dx[src_idx] = acc_fx;
+    grad_dy[src_idx] = acc_fy;
+    grad_dxy[src_idx] = acc_fxy;
+}
+
+template __global__ void gradient_aware_upscale_fused_kernel<float>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float* __restrict__, const float* __restrict__,
+    const float* __restrict__, const float* __restrict__,
+    float* __restrict__);
+
+template __global__ void gradient_aware_upscale_fused_kernel<float2>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float2* __restrict__, const float2* __restrict__,
+    const float2* __restrict__, const float2* __restrict__,
+    float2* __restrict__);
+
+template __global__ void gradient_aware_upscale_fused_kernel<float3>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float3* __restrict__, const float3* __restrict__,
+    const float3* __restrict__, const float3* __restrict__,
+    float3* __restrict__);
+
+template __global__ void gradient_aware_upscale_fused_kernel<float4>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float4* __restrict__, const float4* __restrict__,
+    const float4* __restrict__, const float4* __restrict__,
+    float4* __restrict__);
+
+template __global__ void gradient_aware_upscale_fused_kernel<float5>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float5* __restrict__, const float5* __restrict__,
+    const float5* __restrict__, const float5* __restrict__,
+    float5* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_fused_kernel<float>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float* __restrict__,
+    float* __restrict__, float* __restrict__,
+    float* __restrict__, float* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_fused_kernel<float2>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float2* __restrict__,
+    float2* __restrict__, float2* __restrict__,
+    float2* __restrict__, float2* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_fused_kernel<float3>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float3* __restrict__,
+    float3* __restrict__, float3* __restrict__,
+    float3* __restrict__, float3* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_fused_kernel<float4>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float4* __restrict__,
+    float4* __restrict__, float4* __restrict__,
+    float4* __restrict__, float4* __restrict__);
+
+template __global__ void gradient_aware_upscale_backward_fused_kernel<float5>(
+    const int, const int, const int, const int, const int,
+    const float* __restrict__,
+    const float5* __restrict__,
+    float5* __restrict__, float5* __restrict__,
+    float5* __restrict__, float5* __restrict__);
